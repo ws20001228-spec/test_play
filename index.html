@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>体重追踪器（共享版）</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import {
+      getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot
+    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyCrAa5D6tm03BZRs67qceZGBuBdEkF_dDI",
+      authDomain: "weight-tracker-57254.firebaseapp.com",
+      projectId: "weight-tracker-57254",
+      storageBucket: "weight-tracker-57254.firebasestorage.app",
+      messagingSenderId: "410319924531",
+      appId: "1:410319924531:web:65d098dc82f851133b6246",
+      measurementId: "G-2FXJM5CET9"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db  = getFirestore(app);
+
+    let members        = [];
+    let records        = {};
+    let activeMemberId = null;
+    let chartInstance  = null;
+
+    const COLORS = [
+      '#4f8ef7','#f97316','#22c55e','#a855f7','#ef4444',
+      '#14b8a6','#f59e0b','#ec4899','#6366f1','#84cc16'
+    ];
+    const memberColor = id => COLORS[members.findIndex(m=>m.id===id) % COLORS.length];
+    const initials    = name => name.slice(0,2).toUpperCase();
+    const today       = () => new Date().toISOString().slice(0,10);
+    const formatDate  = d => { const [,m,day]=d.split('-'); return `${m}/${day}`; };
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    // 实时监听成员
+    onSnapshot(collection(db,'members'), snapshot => {
+      members = snapshot.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .sort((a,b) => a.createdAt - b.createdAt);
+      if (!activeMemberId && members.length) activeMemberId = members[0].id;
+      if (activeMemberId && !members.find(m=>m.id===activeMemberId))
+        activeMemberId = members[0]?.id || null;
+      renderMembers();
+      renderMain();
+    });
+
+    // 实时监听记录
+    onSnapshot(collection(db,'records'), snapshot => {
+      records = {};
+      snapshot.docs.forEach(d => {
+        const data = d.data();
+        if (!records[data.memberId]) records[data.memberId] = [];
+        records[data.memberId].push({ date: data.date, weight: data.weight, note: data.note||'' });
+      });
+      Object.keys(records).forEach(k =>
+        records[k].sort((a,b) => a.date.localeCompare(b.date))
+      );
+      renderMain();
+    });
+
+    window.addMember = async () => {
+      const input = document.getElementById('newMemberName');
+      const name  = input.value.trim();
+      if (!name) { showToast('请输入成员姓名'); return; }
+      if (members.find(m=>m.name===name)) { showToast('成员已存在'); return; }
+      const id = 'member_' + Date.now();
+      await setDoc(doc(db,'members',id), { name, createdAt: Date.now() });
+      activeMemberId = id;
+      input.value = '';
+      showToast(`✅ 已添加成员：${name}`);
+    };
+
+    window.deleteMember = async id => {
+      const m = members.find(x=>x.id===id);
+      if (!confirm(`确定删除成员「${m?.name}」及其所有记录吗？`)) return;
+      await deleteDoc(doc(db,'members',id));
+      const recs = records[id] || [];
+      await Promise.all(recs.map(r => deleteDoc(doc(db,'records',`${id}_${r.date}`))));
+      showToast(`🗑️ 已删除成员：${m?.name}`);
+    };
+
+    window.selectMember = id => {
+      activeMemberId = id;
+      renderMembers();
+      renderMain();
+    };
+
+    window.logWeight = async () => {
+      if (!activeMemberId) { showToast('请先添加并选择成员'); return; }
+      const dateVal   = document.getElementById('logDate').value;
+      const weightVal = parseFloat(document.getElementById('logWeight').value);
+      const noteVal   = document.getElementById('logNote').value.trim();
+      if (!dateVal) { showToast('请选择日期'); return; }
+      if (isNaN(weightVal)||weightVal<10||weightVal>500) {
+        showToast('请输入合理的体重（10~500 kg）'); return;
+      }
+      const existing = (records[activeMemberId]||[]).find(r=>r.date===dateVal);
+      if (existing && !confirm(`${dateVal} 已有记录（${existing.weight} kg），是否覆盖？`)) return;
+      await setDoc(doc(db,'records',`${activeMemberId}_${dateVal}`), {
+        memberId: activeMemberId, date: dateVal, weight: weightVal, note: noteVal
+      });
+      document.getElementById('logWeight').value = '';
+      document.getElementById('logNote').value   = '';
+      showToast('✅ 记录已保存到云端 ☁️');
+    };
+
+    window.deleteRecord = async date => {
+      if (!activeMemberId) return;
+      await deleteDoc(doc(db,'records',`${activeMemberId}_${date}`));
+      showToast('🗑️ 已删除记录');
+    };
+
+    function renderMembers() {
+      const list = document.getElementById('membersList');
+      if (!members.length) {
+        list.innerHTML = '<span style="color:var(--muted);font-size:.9rem">暂无成员，请添加～</span>';
+        return;
+      }
+      list.innerHTML = members.map(m => `
+        <div class="member-chip ${m.id===activeMemberId?'active':''}" onclick="selectMember('${m.id}')">
+          <div class="avatar" style="background:${memberColor(m.id)}">${initials(m.name)}</div>
+          <span>${m.name}</span>
+          <button class="del-btn" onclick="event.stopPropagation();deleteMember('${m.id}')">✕</button>
+        </div>`).join('');
+    }
+
+    function renderMain() {
+      const el = document.getElementById('mainContent');
+      if (!activeMemberId) {
+        el.innerHTML = `<div class="no-member"><div class="icon">🙋</div><div>请先在上方添加成员</div></div>`;
+        return;
+      }
+      const member  = members.find(m=>m.id===activeMemberId);
+      const recs    = (records[activeMemberId]||[]).slice().sort((a,b)=>a.date.localeCompare(b.date));
+      const color   = memberColor(activeMemberId);
+      const weights = recs.map(r=>r.weight);
+      const latest  = weights.length ? weights[weights.length-1] : null;
+      const maxW    = weights.length ? Math.max(...weights) : null;
+      const minW    = weights.length ? Math.min(...weights) : null;
+      const diffTotal = weights.length>1 ? weights[weights.length-1]-weights[0] : null;
+      const avg     = weights.length>1 ? (weights.reduce((a,b)=>a+b,0)/weights.length).toFixed(1) : null;
+
+      el.innerHTML = `
+        <div class="main-grid">
+          <div class="card">
+            <h2>📋 添加/更新记录</h2>
+            <div class="form-group">
+              <label>成员</label>
+              <select id="memberSelect" onchange="selectMember(this.value)">
+                ${members.map(m=>`<option value="${m.id}" ${m.id===activeMemberId?'selected':''}>${m.name}</option>`).join('')}
+              </select>
+            </div>
+            <div class="form-group">
+              <label>日期</label>
+              <input type="date" id="logDate" value="${today()}" max="${today()}"/>
+            </div>
+            <div class="form-group">
+              <label>体重（kg）</label>
+              <input type="number" id="logWeight" placeholder="例：65.5" step="0.1" min="10" max="500"/>
+            </div>
+            <div class="form-group">
+              <label>备注（可选）</label>
+              <input type="text" id="logNote" placeholder="例：健身后、早晨空腹…" maxlength="30"/>
+            </div>
+            <button class="btn btn-primary log-btn" onclick="logWeight()">☁️ 保存到云端</button>
+          </div>
+
+          <div class="card">
+            <h2 style="color:${color}">📊 ${member?.name} 的体重趋势</h2>
+            <div class="stats-row">
+              <div class="stat-card">
+                <div class="val">${latest!==null?latest+' kg':'—'}</div>
+                <div class="lbl">最新体重</div>
+              </div>
+              <div class="stat-card">
+                <div class="val ${diffTotal===null?'':diffTotal>0?'pos':'neg'}">
+                  ${diffTotal===null?'—':(diffTotal>0?'+':'')+diffTotal.toFixed(1)+' kg'}
+                </div>
+                <div class="lbl">总变化</div>
+              </div>
+              <div class="stat-card">
+                <div class="val">${recs.length}</div>
+                <div class="lbl">记录天数</div>
+              </div>
+            </div>
+            <div class="stats-row">
+              <div class="stat-card">
+                <div class="val">${maxW!==null?maxW+' kg':'—'}</div>
+                <div class="lbl">最高体重</div>
+              </div>
+              <div class="stat-card">
+                <div class="val">${minW!==null?minW+' kg':'—'}</div>
+                <div class="lbl">最低体重</div>
+              </div>
+              <div class="stat-card">
+                <div class="val">${avg!==null?avg+' kg':'—'}</div>
+                <div class="lbl">平均体重</div>
+              </div>
+            </div>
+            <div class="chart-wrap"><canvas id="weightChart"></canvas></div>
+            <h2 style="margin-bottom:10px">🗂️ 历史记录</h2>
+            <div class="history-wrap">
+              ${recs.length===0
+                ? '<div class="empty-hint">暂无记录，快去添加第一条吧 💪</div>'
+                : `<table>
+                    <thead><tr><th>日期</th><th>体重(kg)</th><th>变化</th><th>备注</th><th></th></tr></thead>
+                    <tbody>
+                      ${[...recs].reverse().map((r,i,arr)=>{
+                        const prev=arr[i+1];
+                        const diff=prev?(r.weight-prev.weight):null;
+                        const ds=diff===null?'—':diff===0?'±0':
+                          diff>0?`<span class="diff-pos">+${diff.toFixed(1)}</span>`:
+                                 `<span class="diff-neg">${diff.toFixed(1)}</span>`;
+                        return `<tr>
+                          <td>${r.date}</td><td><b>${r.weight}</b></td><td>${ds}</td>
+                          <td style="color:var(--muted);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${r.note}</td>
+                          <td><button class="row-del" onclick="deleteRecord('${r.date}')">🗑</button></td>
+                        </tr>`;
+                      }).join('')}
+                    </tbody>
+                  </table>`
+              }
+            </div>
+          </div>
+        </div>`;
+
+      if (chartInstance) { chartInstance.destroy(); chartInstance = null; }
+      const ctx = document.getElementById('weightChart');
+      if (!ctx) return;
+      if (recs.length===0) {
+        ctx.parentElement.innerHTML = '<div class="empty-hint" style="padding:40px 0">📉 添加记录后图表将显示在这里</div>';
+        return;
+      }
+      chartInstance = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: recs.map(r=>formatDate(r.date)),
+          datasets: [{
+            label: `${member?.name} 体重(kg)`,
+            data: recs.map(r=>r.weight),
+            borderColor: color, backgroundColor: color+'22',
+            pointBackgroundColor: color,
+            pointRadius: recs.length>30?2:5, pointHoverRadius: 7,
+            fill: true, tension: 0.35, borderWidth: 2.5
+          }]
+        },
+        options: {
+          responsive: true, maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: { callbacks: {
+              label: c => ` ${c.parsed.y} kg`,
+              afterLabel: c => { const n=recs[c.dataIndex].note; return n?`备注：${n}`:''; }
+            }}
+          },
+          scales: {
+            y: { grid:{color:'#f1f5f9'}, ticks:{callback:v=>v+' kg'} },
+            x: { grid:{display:false} }
+          }
+        }
+      });
+    }
+
+    document.getElementById('newMemberName')
+      .addEventListener('keydown', e => { if (e.key==='Enter') window.addMember(); });
+  </script>
+
+  <style>
+    :root {
+      --primary:#4f8ef7; --primary-dark:#2563eb;
+      --danger:#ef4444; --success:#22c55e;
+      --bg:#f0f4ff; --card:#ffffff; --text:#1e293b;
+      --muted:#94a3b8; --border:#e2e8f0;
+      --shadow:0 4px 24px rgba(79,142,247,.10); --radius:16px;
+    }
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+    header{background:linear-gradient(135deg,#4f8ef7,#6366f1);color:#fff;padding:28px 32px 20px;box-shadow:0 2px 12px rgba(79,142,247,.18)}
+    header h1{font-size:1.8rem;font-weight:700;letter-spacing:1px}
+    header p{font-size:.95rem;opacity:.85;margin-top:4px}
+    .cloud-badge{display:inline-flex;align-items:center;gap:5px;background:#dcfce7;color:#16a34a;padding:3px 12px;border-radius:999px;font-size:.8rem;font-weight:600;margin-top:8px}
+    .container{max-width:1100px;margin:0 auto;padding:28px 16px}
+    .members-section{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px 24px;margin-bottom:24px}
+    .members-section h2{font-size:1.1rem;margin-bottom:14px;color:var(--primary-dark)}
+    .members-list{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+    .member-chip{display:flex;align-items:center;gap:6px;background:var(--bg);border:2px solid var(--border);border-radius:999px;padding:6px 14px 6px 10px;cursor:pointer;transition:all .2s;font-size:.92rem}
+    .member-chip.active{border-color:var(--primary);background:#dbeafe;color:var(--primary-dark);font-weight:600}
+    .member-chip .avatar{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:.85rem;font-weight:700;color:#fff;flex-shrink:0}
+    .member-chip .del-btn{background:none;border:none;cursor:pointer;color:var(--muted);font-size:1rem;margin-left:2px;padding:0 2px;transition:color .15s}
+    .member-chip .del-btn:hover{color:var(--danger)}
+    .add-member-row{display:flex;gap:10px;flex-wrap:wrap}
+    .add-member-row input{flex:1;min-width:160px;padding:8px 14px;border:2px solid var(--border);border-radius:999px;font-size:.95rem;outline:none;transition:border-color .2s}
+    .add-member-row input:focus{border-color:var(--primary)}
+    .btn{padding:8px 22px;border-radius:999px;border:none;cursor:pointer;font-size:.95rem;font-weight:600;transition:background .2s,transform .1s}
+    .btn:active{transform:scale(.97)}
+    .btn-primary{background:var(--primary);color:#fff}
+    .btn-primary:hover{background:var(--primary-dark)}
+    .main-grid{display:grid;grid-template-columns:340px 1fr;gap:24px}
+    @media(max-width:800px){.main-grid{grid-template-columns:1fr}}
+    .card{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);padding:24px}
+    .card h2{font-size:1.05rem;color:var(--primary-dark);margin-bottom:18px}
+    .form-group{margin-bottom:14px}
+    .form-group label{display:block;font-size:.88rem;color:var(--muted);margin-bottom:5px}
+    .form-group input,.form-group select{width:100%;padding:9px 14px;border:2px solid var(--border);border-radius:10px;font-size:.97rem;outline:none;transition:border-color .2s}
+    .form-group input:focus,.form-group select:focus{border-color:var(--primary)}
+    .log-btn{width:100%;margin-top:4px;padding:11px;font-size:1rem;border-radius:10px}
+    .stats-row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}
+    .stat-card{background:var(--bg);border-radius:12px;padding:12px 10px;text-align:center}
+    .stat-card .val{font-size:1.4rem;font-weight:700;color:var(--primary-dark)}
+    .stat-card .lbl{font-size:.75rem;color:var(--muted);margin-top:2px}
+    .stat-card .val.pos{color:var(--danger)}
+    .stat-card .val.neg{color:var(--success)}
+    .chart-wrap{position:relative;height:240px;margin-bottom:18px}
+    .history-wrap{max-height:220px;overflow-y:auto}
+    table{width:100%;border-collapse:collapse;font-size:.9rem}
+    th{background:var(--bg);color:var(--muted);font-weight:600;padding:8px 10px;text-align:left;position:sticky;top:0;z-index:1}
+    td{padding:8px 10px;border-bottom:1px solid var(--border)}
+    tr:last-child td{border-bottom:none}
+    tr:hover td{background:#f8faff}
+    .diff-pos{color:var(--danger);font-weight:600}
+    .diff-neg{color:var(--success);font-weight:600}
+    .row-del{background:none;border:none;cursor:pointer;color:var(--muted);font-size:1rem;transition:color .15s}
+    .row-del:hover{color:var(--danger)}
+    .empty-hint{text-align:center;padding:28px 0;color:var(--muted);font-size:.92rem}
+    #toast{position:fixed;bottom:28px;left:50%;transform:translateX(-50%) translateY(60px);background:#1e293b;color:#fff;padding:11px 26px;border-radius:999px;font-size:.92rem;box-shadow:0 4px 18px rgba(0,0,0,.18);transition:transform .3s,opacity .3s;opacity:0;pointer-events:none;z-index:999}
+    #toast.show{transform:translateX(-50%) translateY(0);opacity:1}
+    .no-member{text-align:center;padding:60px 20px;color:var(--muted);font-size:1rem}
+    .no-member .icon{font-size:3.5rem;margin-bottom:10px}
+  </style>
+</head>
+<body>
+<header>
+  <h1>⚖️ 体重追踪器</h1>
+  <p>记录每个人每天的体重变化，轻松掌握健康趋势</p>
+  <div class="cloud-badge">☁️ 实时云端同步 · 多人共享</div>
+</header>
+<div class="container">
+  <div class="members-section">
+    <h2>👥 成员管理</h2>
+    <div class="members-list" id="membersList">
+      <span style="color:var(--muted);font-size:.9rem">连接中…</span>
+    </div>
+    <div class="add-member-row">
+      <input type="text" id="newMemberName" placeholder="输入新成员姓名…" maxlength="12"/>
+      <button class="btn btn-primary" onclick="addMember()">＋ 添加成员</button>
+    </div>
+  </div>
+  <div id="mainContent"></div>
+</div>
+<div id="toast"></div>
+</body>
+</html>
